@@ -89,6 +89,7 @@ codex mcp add inbox_mcp -- uv run --directory /path/to/inbox-mcp inbox-mcp
 | [docs/operating-handoff.md](docs/operating-handoff.md) | Running this to process a real inbox (CWD, `operating/`, scheduling) |
 | [docs/daily-run-prompt.template.md](docs/daily-run-prompt.template.md) | A generic inbox-triage prompt to copy & personalize |
 | [docs/reply-style-guide.template.md](docs/reply-style-guide.template.md) | A generic reply-voice guide to copy & personalize |
+| [docs/scheduler-inject.template.md](docs/scheduler-inject.template.md) | The wrapper your scheduler injects each run (pointer + guardrails + completion sentinel) |
 
 ## Security
 

@@ -108,6 +108,7 @@ and per-user, so the repo ships only generic, PII-free **templates**:
 |---|---|---|
 | `docs/daily-run-prompt.template.md` | `operating/daily-run-prompt.md` | The instruction injected each run: which queries to read, how to classify, when to upsert/draft/post, how to label. |
 | `docs/reply-style-guide.template.md` | `operating/reply-style-guide.md` | Tone/structure rules the agent follows when generating reply drafts. |
+| `docs/scheduler-inject.template.md` | `operating/<your>-inject.md` | The thin wrapper your scheduler injects each run (points at `daily-run-prompt.md`, adds guardrails + the completion sentinel). See §8. |
 
 To onboard a user:
 
@@ -259,6 +260,9 @@ moved the folder."
   siblings by **relative path** and expects the agent to `Read` them, so the agent
   must have file-read capability and the **correct CWD** (this repo). Pasting only
   the prompt body without those siblings degrades classification/voice silently.
+  A ready-made wrapper is shipped at
+  [`docs/scheduler-inject.template.md`](scheduler-inject.template.md) — copy it to
+  `operating/<your>-inject.md`, and inject **that file's body** verbatim each run.
 - **Non-interactive tool approval is required.** A scheduled session cannot answer
   permission prompts. Pre-authorize the `inbox_mcp` tools (Claude Code: allowed-tools
   / bypass-permissions for this server; Codex: an approval policy that doesn't block
