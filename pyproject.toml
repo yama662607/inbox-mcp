@@ -1,0 +1,56 @@
+[project]
+name = "inbox-mcp"
+version = "0.1.0"
+description = "Privacy-preserving MCP server (Gmail + Calendar + Slack) that reads & masks email, upserts calendar events, and posts a digest — built for agent-driven personal inbox automation."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "yama662607" }
+]
+keywords = ["mcp", "gmail", "google-calendar", "slack", "pii", "masking", "email-automation", "fastmcp"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications :: Email",
+    "Topic :: Office/Business :: Scheduling",
+]
+requires-python = ">=3.13"
+dependencies = [
+    "google-api-python-client>=2.197.0",
+    "google-auth>=2.55.0",
+    "google-auth-httplib2>=0.4.0",
+    "google-auth-oauthlib>=1.4.0",
+    "httpx>=0.28.1",
+    "mcp[cli]>=1.27.2",
+    "pydantic>=2.13.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/yama662607/inbox-mcp"
+Repository = "https://github.com/yama662607/inbox-mcp"
+Issues = "https://github.com/yama662607/inbox-mcp/issues"
+
+[project.optional-dependencies]
+# Optional NLP backend for the PII layer (full PERSON / LOCATION NER). Imported
+# lazily in masking/pii.py; the pipeline falls back to a regex baseline when this
+# extra is absent. After `uv sync --extra nlp`, also download a spaCy model:
+#   python -m spacy download en_core_web_lg   (or en_core_web_sm for a smaller one)
+nlp = [
+    "presidio-analyzer>=2.2",
+    "presidio-anonymizer>=2.2",
+]
+
+[project.scripts]
+inbox-mcp = "inbox_mcp.__main__:main"
+
+[build-system]
+requires = ["uv_build>=0.11.15,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.0",
+]

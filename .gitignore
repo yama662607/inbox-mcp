@@ -1,0 +1,30 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+*.pyc
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv/
+
+# Test / tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets / credentials — NEVER commit
+credential.json
+token.json
+*.token.json
+.env
+
+# Private operating layer — the user's personalized prompts / taxonomy / voice.
+# Present on disk (the agent's CWD reads it) but NEVER published. Generic,
+# PII-free templates live in docs/*.template.md instead.
+operating/
+
+# Runtime output written by the daily run
+session.log
