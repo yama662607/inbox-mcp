@@ -129,24 +129,32 @@ the PII phone baseline from tokenizing date-shaped digit runs.
 **reversible** `<TYPE_x>` token recorded in the in-memory vault. The same
 original value maps to the same token within a run.
 
-Two backends with graceful degradation:
+Two backends, selected **per body, not combined**:
 
 1. **Presidio (optional `[nlp]` extra).** When `presidio-analyzer` and a spaCy
    model (`en_core_web_lg` preferred, else `en_core_web_sm`) are installed, an
-   `AnalyzerEngine` provides full NER — including **PERSON** and **LOCATION**.
+   `AnalyzerEngine` provides NER — including **PERSON** and **LOCATION**.
    Presidio is used for *detection only*; its spans are mapped to vault-backed
    tokens, not its own anonymizer operators. The analyzer is lazily imported and
    cached, and a missing dependency/model is logged exactly once.
 2. **Regex baseline (always available).** `EMAIL` and `PHONE` regexes cover the
    common reversible PII with no extra dependencies.
 
-> **Important:** without the optional Presidio extra, the baseline detects
-> **email and phone only**. **Names and locations stay unmasked.** If you need
-> PERSON/LOCATION masking, install the `[nlp]` extra and a spaCy model:
+> **Important — names are NOT masked by default, and Presidio is English-only.**
+> - Without the `[nlp]` extra, the baseline detects **email and phone only**;
+>   **names and locations stay unmasked** (they go to your model as-is).
+> - The two backends are **mutually exclusive per body** (`anonymize_pii` uses
+>   Presidio's spans *or*, if it returns none, the regex baseline — never the
+>   union). Installing Presidio therefore *replaces* the baseline for any body it
+>   produces spans on, which can change email/phone coverage — not strictly add to it.
+> - The spaCy model is **English** (`en_core_web_*`). **Non-English names/locations
+>   (e.g. Japanese 山田太郎) are not detected even with the `[nlp]` extra.** There is
+>   no Japanese NER here by design — so for a Japanese mailbox, names reach the
+>   model regardless. Treat unmasked names as an accepted property, not a gap to
+>   fix with `[nlp]`.
 >
-> ```
-> python -m spacy download en_core_web_lg
-> ```
+> To add (English) PERSON/LOCATION masking anyway: install the extra and a model
+> (`uv sync --extra nlp` then `python -m spacy download en_core_web_lg`).
 
 Token type prefixes: `PERSON`, `EMAIL`, `PHONE`, `LOCATION`, `ORG`.
 
@@ -281,3 +289,25 @@ Logging is **stderr-only and never includes raw bodies or secrets.** The vault
 logs only counts and suffix-stripped token placeholders (`<EMAIL_*>` via
 `redact_token_n`), and `redact_for_log()` returns `[omitted]` in place of any
 potentially sensitive value.
+
+## Trust boundary — what is NOT masked
+
+Masking guards the **happy-path read surface** (bodies, snippets, headers of the
+Gmail read tools). Several things sit *outside* that boundary — know them:
+
+- **Names / non-English PII** — unmasked by default (see the Important callout above).
+- **Tool error strings** — `core/errors.py` builds messages from the raw
+  exception, including an upstream HTTP response excerpt (`resp.text[:300]`, for
+  Slack/HTTP errors) and the fallback `f"{type}: {exc}"`. These are *not* run
+  through `sanitize`. They reach the agent (and may land in the digest's
+  ⚠️ error section). In practice they carry API metadata, not email bodies, but
+  treat error text as untrusted-for-PII.
+- **De-tokenized write outputs** — by design, `desanitize()` restores real names /
+  emails / phones into what you write to Calendar, Slack and the reply draft.
+  Those destinations therefore hold real PII (secrets stay redacted).
+- **`session.log`** — written by the *prompt* (not the server) and contains
+  human-readable, de-tokenized results (company / person names). It is a
+  PII-bearing file at rest. See `docs/operating-handoff.md` §5 for handling
+  (permissions, rotation).
+- **The model itself** — masked text still goes to whatever LLM backs your agent.
+  Masking limits the blast radius; it does not remove the need to trust that model.

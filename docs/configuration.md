@@ -43,7 +43,7 @@ The server requests exactly two scopes (`src/inbox_mcp/core/google_auth.py`):
 4. **APIs & Services → Credentials → Create credentials → OAuth client ID**, choose application type **Desktop app**.
 5. Download the client JSON. Save it to the path in `GOOGLE_CREDENTIALS_PATH` (recommended: `~/.config/inbox-mcp/credential.json`).
 
-> **Testing vs Production mode.** While the OAuth consent screen is in **"Testing"** publishing status, Google expires the issued **refresh token after ~7 days**, after which the next Google tool call will trigger the browser consent flow again. For an unattended daily run this is the most common breakage. To get a long-lived refresh token, move the consent screen to **"Production"** (publishing status: In production). With only the gmail/calendar scopes and yourself as the user, this typically does not require Google verification for personal use, but the unverified-app warning screen may still appear during consent — proceed past it for your own account.
+> **Testing vs Production mode.** While the OAuth consent screen is in **"Testing"** publishing status, Google expires the issued **refresh token after ~7 days**. When that happens the next Google tool call **fails with an auth error** — the server attempts a refresh, the dead refresh token raises `invalid_grant`, and (because the cached creds still carry a refresh token) the code does **not** silently re-open the browser. The error surfaces as a tool `{"error":...}` that the daily prompt routes into the digest's error section; the run does not hang, but **every Google action keeps failing until you re-authenticate** (see [Re-authentication & recovery](#re-authentication--recovery)). For an **unattended daily run, moving the consent screen to "Production" is effectively a hard prerequisite** — otherwise you re-auth roughly weekly. Set publishing status to **"In production"**; with only the gmail/calendar scopes and yourself as the user this typically needs no Google verification for personal use, though the unverified-app warning may still appear during consent (proceed past it for your own account). A Production refresh token has no fixed expiry (it lasts until revoked, unused for ~6 months, or a password change).
 
 ### First-run browser consent
 
@@ -56,6 +56,18 @@ The first time a Google tool runs and no valid `token.json` exists, the server r
 Because this step needs a real browser, **do the first run interactively** (e.g. invoke a Google tool once from your agent at a terminal you can see) before relying on the scheduled daemon. After that, the token auto-refreshes silently; you only re-consent if the token is revoked or expires (see Testing mode above).
 
 > `credential.json` and `token.json` are both gitignored (`credential.json`, `token.json`, `*.token.json`). Never commit either.
+
+### Re-authentication & recovery
+
+The Google token can die three ways: the **Testing-mode ~7-day expiry**, an explicit **revoke** (Google account → Security → Third-party access), or a **password change**. The server does **not** self-heal from a dead *refresh* token — `creds.refresh()` raises `invalid_grant`, which the tool turns into an error message. So a dead token shows up as **Google tool calls erroring every run** (visible in the digest's ⚠️ error section and the server's stderr), not as a silent hang.
+
+**Recovery procedure:**
+
+1. Delete the stale token: `rm <GOOGLE_TOKEN_PATH>` (default `~/.config/inbox-mcp/token.json`).
+2. **Re-run the interactive OAuth flow on a machine with a browser**: trigger one Google tool from the agent at a visible terminal (it will `run_local_server` and open the browser). On a headless host, do this on a desktop and copy the resulting `token.json` over.
+3. **Restart the agent/MCP session.** The server caches the built Gmail/Calendar service per process (`_services` in `core/google_auth.py`); a long-lived TUI session that injected the prompt hours ago will keep using the **old** credentials object even after you replace `token.json`. Re-registration is not enough — the stdio server process must be restarted so it rebuilds the service from the new token.
+
+To avoid this loop, run the consent screen in **Production** (no weekly expiry). Back up a known-good `token.json` — losing it forces another interactive browser bootstrap.
 
 ---
 

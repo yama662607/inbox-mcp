@@ -54,7 +54,7 @@ or your automation daemon — this repo ships the tools, not a scheduler. See
 
 ```sh
 # 1. install
-uv sync                      # add `--extra nlp` for Presidio name/location masking
+uv sync                      # add `--extra nlp` for Presidio (English-only) PERSON/LOCATION masking; names are unmasked by default
 
 # 2. configure (secrets live OUTSIDE the repo)
 cp .env.example ~/.config/inbox-mcp/.env
