@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .app import mcp
 from .core.errors import handle_error
-from .core.google_auth import get_gmail_service
+from .core.google_auth import execute_google_request, get_gmail_service
 from .logging_setup import get_logger
 from .masking import desanitize, sanitize
 
@@ -231,7 +231,10 @@ def _summary_from_message(msg: dict, name_map: dict[str, str] | None = None) -> 
 
 def _list_labels(service) -> list[dict]:
     """Return all labels for the account (synchronous)."""
-    resp = service.users().labels().list(userId=_USER_ID).execute()
+    resp = execute_google_request(
+        service.users().labels().list(userId=_USER_ID),
+        operation="gmail labels list",
+    )
     return resp.get("labels", [])
 
 
@@ -292,8 +295,8 @@ def _resolve_label_ids(
                         "messageListVisibility": "show",
                     },
                 )
-                .execute()
             )
+            created = execute_google_request(created, operation="gmail label create")
             by_name[key] = created["id"]
             resolved.append(created["id"])
             logger.info("Created Gmail label %r -> %s", name, created["id"])
@@ -324,7 +327,10 @@ def _apply_labels_sync(
             body["addLabelIds"] = add_ids
         if remove_ids:
             body["removeLabelIds"] = remove_ids
-        service.users().messages().batchModify(userId=_USER_ID, body=body).execute()
+        execute_google_request(
+            service.users().messages().batchModify(userId=_USER_ID, body=body),
+            operation="gmail messages batchModify",
+        )
         applied = True
 
     return {
@@ -500,7 +506,7 @@ async def gmail_search_emails(params: GmailSearchEmailsInput) -> str:
         service = await asyncio.to_thread(get_gmail_service)
 
         def _list() -> dict:
-            return (
+            return execute_google_request(
                 service.users()
                 .messages()
                 .list(
@@ -508,42 +514,47 @@ async def gmail_search_emails(params: GmailSearchEmailsInput) -> str:
                     q=query,
                     maxResults=params.max_results,
                     pageToken=params.page_token,
-                )
-                .execute()
+                ),
+                operation="gmail messages list",
             )
 
         listing = await asyncio.to_thread(_list)
         ids = [m["id"] for m in listing.get("messages", [])]
         next_token = listing.get("nextPageToken")
 
-        def _fetch_summaries() -> list[dict]:
+        def _fetch_summaries() -> tuple[list[dict], list[dict]]:
             name_map = _label_name_map(service)
             summaries: list[dict] = []
+            errors: list[dict] = []
             for mid in ids:
-                msg = (
-                    service.users()
-                    .messages()
-                    .get(
-                        userId=_USER_ID,
-                        id=mid,
-                        format="metadata",
-                        metadataHeaders=list(_SUMMARY_HEADERS),
+                try:
+                    msg = execute_google_request(
+                        service.users()
+                        .messages()
+                        .get(
+                            userId=_USER_ID,
+                            id=mid,
+                            format="metadata",
+                            metadataHeaders=list(_SUMMARY_HEADERS),
+                        ),
+                        operation=f"gmail message metadata get {mid}",
                     )
-                    .execute()
-                )
-                summaries.append(_summary_from_message(msg, name_map))
-            return summaries
+                    summaries.append(_summary_from_message(msg, name_map))
+                except Exception as exc:  # noqa: BLE001 - preserve partial result
+                    errors.append({"message_id": mid, "error": handle_error(exc)})
+            return summaries, errors
 
-        summaries = await asyncio.to_thread(_fetch_summaries)
+        summaries, errors = await asyncio.to_thread(_fetch_summaries)
 
-        return json.dumps(
-            {
-                "query": query,
-                "count": len(summaries),
-                "messages": summaries,
-                "next_page_token": next_token,
-            }
-        )
+        result = {
+            "query": query,
+            "count": len(summaries),
+            "messages": summaries,
+            "next_page_token": next_token,
+        }
+        if errors:
+            result["errors"] = errors
+        return json.dumps(result)
     except Exception as e:  # noqa: BLE001 - convert to actionable JSON error
         return json.dumps({"error": handle_error(e)})
 
@@ -567,7 +578,7 @@ async def gmail_search_email_ids(params: GmailSearchEmailIdsInput) -> str:
         service = await asyncio.to_thread(get_gmail_service)
 
         def _list() -> dict:
-            return (
+            return execute_google_request(
                 service.users()
                 .messages()
                 .list(
@@ -575,8 +586,8 @@ async def gmail_search_email_ids(params: GmailSearchEmailIdsInput) -> str:
                     q=params.query,
                     maxResults=params.max_results,
                     pageToken=params.page_token,
-                )
-                .execute()
+                ),
+                operation="gmail message ids list",
             )
 
         listing = await asyncio.to_thread(_list)
@@ -614,47 +625,54 @@ async def gmail_batch_read_email(params: GmailBatchReadEmailInput) -> str:
     try:
         service = await asyncio.to_thread(get_gmail_service)
 
-        def _fetch() -> list[dict]:
+        def _fetch() -> tuple[list[dict], list[dict]]:
             name_map = _label_name_map(service)
             out: list[dict] = []
+            errors: list[dict] = []
             for mid in params.message_ids:
-                msg = (
-                    service.users()
-                    .messages()
-                    .get(userId=_USER_ID, id=mid, format=params.format)
-                    .execute()
-                )
-                payload = msg.get("payload", {})
-                headers = _headers_to_dict(payload.get("headers", []))
-                raw_body = (
-                    _extract_body(payload) if params.format == "full" else ""
-                )
-                body = sanitize(raw_body)
-                message_id = headers.get("message-id", "")
-                label_ids = msg.get("labelIds", [])
-                out.append(
-                    {
-                        "id": msg.get("id"),
-                        "threadId": msg.get("threadId"),
-                        "labelIds": label_ids,
-                        "labels": _label_names(label_ids, name_map),
-                        "from": sanitize(headers.get("from", "")),
-                        "to": sanitize(headers.get("to", "")),
-                        "cc": sanitize(headers.get("cc", "")),
-                        "subject": sanitize(headers.get("subject", "")),
-                        "date": headers.get("date", ""),
-                        "snippet": sanitize(msg.get("snippet", "")),
-                        "body": body,
-                        "message_id": message_id,
-                        "apple_mail_url": apple_mail_url(message_id),
-                        "gmail_url": gmail_url(msg.get("id")),
-                    }
-                )
-            return out
+                try:
+                    msg = execute_google_request(
+                        service.users()
+                        .messages()
+                        .get(userId=_USER_ID, id=mid, format=params.format),
+                        operation=f"gmail message get {mid}",
+                    )
+                    payload = msg.get("payload", {})
+                    headers = _headers_to_dict(payload.get("headers", []))
+                    raw_body = (
+                        _extract_body(payload) if params.format == "full" else ""
+                    )
+                    body = sanitize(raw_body)
+                    message_id = headers.get("message-id", "")
+                    label_ids = msg.get("labelIds", [])
+                    out.append(
+                        {
+                            "id": msg.get("id"),
+                            "threadId": msg.get("threadId"),
+                            "labelIds": label_ids,
+                            "labels": _label_names(label_ids, name_map),
+                            "from": sanitize(headers.get("from", "")),
+                            "to": sanitize(headers.get("to", "")),
+                            "cc": sanitize(headers.get("cc", "")),
+                            "subject": sanitize(headers.get("subject", "")),
+                            "date": headers.get("date", ""),
+                            "snippet": sanitize(msg.get("snippet", "")),
+                            "body": body,
+                            "message_id": message_id,
+                            "apple_mail_url": apple_mail_url(message_id),
+                            "gmail_url": gmail_url(msg.get("id")),
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001 - preserve partial result
+                    errors.append({"message_id": mid, "error": handle_error(exc)})
+            return out, errors
 
-        messages = await asyncio.to_thread(_fetch)
+        messages, errors = await asyncio.to_thread(_fetch)
 
-        return json.dumps({"count": len(messages), "messages": messages})
+        result = {"count": len(messages), "messages": messages}
+        if errors:
+            result["errors"] = errors
+        return json.dumps(result)
     except Exception as e:  # noqa: BLE001
         return json.dumps({"error": handle_error(e)})
 
@@ -678,11 +696,11 @@ async def gmail_read_email_thread(params: GmailReadEmailThreadInput) -> str:
         service = await asyncio.to_thread(get_gmail_service)
 
         def _fetch() -> dict:
-            return (
+            return execute_google_request(
                 service.users()
                 .threads()
-                .get(userId=_USER_ID, id=params.thread_id, format="full")
-                .execute()
+                .get(userId=_USER_ID, id=params.thread_id, format="full"),
+                operation=f"gmail thread get {params.thread_id}",
             )
 
         thread = await asyncio.to_thread(_fetch)
@@ -799,7 +817,7 @@ async def gmail_bulk_label_matching(params: GmailBulkLabelMatchingInput) -> str:
             page_token: str | None = None
             while len(ids) < params.max_results:
                 remaining = params.max_results - len(ids)
-                resp = (
+                resp = execute_google_request(
                     service.users()
                     .messages()
                     .list(
@@ -807,8 +825,8 @@ async def gmail_bulk_label_matching(params: GmailBulkLabelMatchingInput) -> str:
                         q=params.query,
                         maxResults=min(remaining, 500),
                         pageToken=page_token,
-                    )
-                    .execute()
+                    ),
+                    operation="gmail bulk label search",
                 )
                 ids.extend(m["id"] for m in resp.get("messages", []))
                 page_token = resp.get("nextPageToken")
@@ -853,7 +871,10 @@ def _user_email(service) -> str:
     """Return the authenticated account's email address (cached per process)."""
     global _user_email_cache
     if _user_email_cache is None:
-        profile = service.users().getProfile(userId=_USER_ID).execute()
+        profile = execute_google_request(
+            service.users().getProfile(userId=_USER_ID),
+            operation="gmail profile get",
+        )
         _user_email_cache = profile.get("emailAddress", "")
     return _user_email_cache
 
@@ -958,23 +979,23 @@ async def gmail_create_reply_draft(params: GmailCreateReplyDraftInput) -> str:
             mime.set_content(body)
 
             raw = base64.urlsafe_b64encode(mime.as_bytes()).decode()
-            created = (
+            created = execute_google_request(
                 service.users()
                 .drafts()
                 .create(
                     userId=_USER_ID,
                     body={"message": {"raw": raw, "threadId": params.thread_id}},
-                )
-                .execute()
+                ),
+                operation="gmail draft create",
             )
             draft_id = created["id"]
             draft_msg_id = created["message"]["id"]
             # Read the stored Message-ID back in case Gmail reformatted it.
-            stored = (
+            stored = execute_google_request(
                 service.users()
                 .drafts()
-                .get(userId=_USER_ID, id=draft_id, format="metadata")
-                .execute()
+                .get(userId=_USER_ID, id=draft_id, format="metadata"),
+                operation=f"gmail draft metadata get {draft_id}",
             )
             headers = _headers_to_dict(
                 stored.get("message", {}).get("payload", {}).get("headers", [])

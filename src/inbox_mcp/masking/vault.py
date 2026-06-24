@@ -86,9 +86,13 @@ class Vault:
                 return cached
 
             # Mint a fresh, unguessable token. Re-roll on the (vanishingly rare)
-            # chance of a suffix collision with an existing token.
+            # chance of a suffix collision with an existing token. Also avoid an
+            # all-digit hex suffix so tokens can never look like old counters.
             while True:
-                token = f"<{entity}_{_secrets.token_hex(_TOKEN_RAND_BYTES)}>"
+                suffix = _secrets.token_hex(_TOKEN_RAND_BYTES)
+                if suffix.isdigit():
+                    continue
+                token = f"<{entity}_{suffix}>"
                 if token not in self._token_to_plain:
                     break
 
