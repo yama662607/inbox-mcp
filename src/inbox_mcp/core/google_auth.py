@@ -14,12 +14,19 @@ inside ``asyncio.to_thread``.
 from __future__ import annotations
 
 import os
+import socket
+import ssl
 import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
 
+import google_auth_httplib2
+import httplib2
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.errors import HttpError
 from googleapiclient.discovery import build
 
 from ..config import Settings, get_settings
@@ -36,6 +43,101 @@ SCOPES = [
 # tool call. Guarded because tools may run concurrently in threads.
 _lock = threading.Lock()
 _services: dict[str, object] = {}
+
+
+@dataclass(frozen=True)
+class GoogleRetryConfig:
+    timeout_sec: int = 20
+    max_attempts: int = 3
+    base_backoff_sec: float = 0.5
+
+
+def _int_env(name: str, default: int, *, minimum: int) -> int:
+    try:
+        value = int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+    return max(minimum, value)
+
+
+def _float_env(name: str, default: float, *, minimum: float) -> float:
+    try:
+        value = float(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+    return max(minimum, value)
+
+
+def _retry_config() -> GoogleRetryConfig:
+    return GoogleRetryConfig(
+        timeout_sec=_int_env("INBOX_MCP_GOOGLE_TIMEOUT_SEC", 20, minimum=1),
+        max_attempts=_int_env("INBOX_MCP_GOOGLE_MAX_ATTEMPTS", 3, minimum=1),
+        base_backoff_sec=_float_env(
+            "INBOX_MCP_GOOGLE_BASE_BACKOFF_SEC", 0.5, minimum=0.0
+        ),
+    )
+
+
+def _is_retryable_http_error(exc: HttpError) -> bool:
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    try:
+        status_code = int(status)
+    except (TypeError, ValueError):
+        return False
+    return status_code == 429 or 500 <= status_code <= 599
+
+
+def _is_retryable_transport_error(exc: Exception) -> bool:
+    return isinstance(
+        exc,
+        (
+            TimeoutError,
+            socket.timeout,
+            ssl.SSLError,
+            ConnectionError,
+            httplib2.ServerNotFoundError,
+        ),
+    )
+
+
+def execute_google_request(request, *, operation: str | None = None):
+    """Execute a Google API request with bounded retry for transport failures.
+
+    Retry only transient classes: timeout/SSL/connection failures, 429, and
+    5xx. Auth/scope/client errors such as invalid_grant, 401, 403, and most 4xx
+    are returned immediately so the agent does not mistake them for absence of
+    mail or calendar data.
+    """
+    config = _retry_config()
+    label = operation or "google request"
+    for attempt in range(1, config.max_attempts + 1):
+        try:
+            return request.execute(num_retries=0)
+        except HttpError as exc:
+            retryable = _is_retryable_http_error(exc)
+            if not retryable or attempt >= config.max_attempts:
+                raise
+            status = getattr(getattr(exc, "resp", None), "status", "unknown")
+            logger.warning(
+                "%s failed with retryable Google HTTP %s (attempt %d/%d)",
+                label,
+                status,
+                attempt,
+                config.max_attempts,
+            )
+        except Exception as exc:
+            if not _is_retryable_transport_error(exc) or attempt >= config.max_attempts:
+                raise
+            logger.warning(
+                "%s failed with retryable transport error %s (attempt %d/%d)",
+                label,
+                type(exc).__name__,
+                attempt,
+                config.max_attempts,
+            )
+        time.sleep(config.base_backoff_sec * (2 ** (attempt - 1)))
+
+    raise RuntimeError(f"{label} exhausted Google retry attempts")
 
 
 def _persist_token(creds: Credentials, token_path: Path) -> None:
@@ -91,7 +193,9 @@ def _get_service(api: str, version: str, settings: Settings | None = None):
             return cached
         settings = settings or get_settings()
         creds = _load_credentials(settings)
-        service = build(api, version, credentials=creds, cache_discovery=False)
+        http = httplib2.Http(timeout=_retry_config().timeout_sec)
+        authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=http)
+        service = build(api, version, http=authed_http, cache_discovery=False)
         _services[cache_key] = service
         return service
 

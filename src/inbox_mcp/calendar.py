@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .app import mcp
 from .config import get_settings
 from .core.errors import handle_error
-from .core.google_auth import get_calendar_service
+from .core.google_auth import execute_google_request, get_calendar_service
 from .logging_setup import get_logger
 from .masking import desanitize
 
@@ -226,19 +226,21 @@ def _upsert_event_sync(data: CalendarUpsertEventInput, calendar_id: str, ical_ui
     service = get_calendar_service()
     body = _build_event_body(data, ical_uid)
 
-    existing = (
-        service.events()
-        .list(calendarId=calendar_id, iCalUID=ical_uid, showDeleted=False)
-        .execute()
+    existing = execute_google_request(
+        service.events().list(
+            calendarId=calendar_id, iCalUID=ical_uid, showDeleted=False
+        ),
+        operation="calendar events list by iCalUID",
     )
     items = existing.get("items", [])
 
     if items:
         event_id = items[0]["id"]
-        result = (
-            service.events()
-            .update(calendarId=calendar_id, eventId=event_id, body=body)
-            .execute()
+        result = execute_google_request(
+            service.events().update(
+                calendarId=calendar_id, eventId=event_id, body=body
+            ),
+            operation=f"calendar event update {event_id}",
         )
         return {"action": "updated", "event": result}
 
@@ -247,16 +249,18 @@ def _upsert_event_sync(data: CalendarUpsertEventInput, calendar_id: str, ical_ui
     # calendars/configs reject import_ (e.g. 403); fall back to insert(), which
     # still accepts an iCalUID on a calendar the user owns.
     try:
-        result = (
-            service.events().import_(calendarId=calendar_id, body=body).execute()
+        result = execute_google_request(
+            service.events().import_(calendarId=calendar_id, body=body),
+            operation="calendar event import",
         )
     except HttpError as import_err:
         logger.warning(
             "events.import_ failed (%s); falling back to events.insert",
             getattr(import_err, "status_code", "?"),
         )
-        result = (
-            service.events().insert(calendarId=calendar_id, body=body).execute()
+        result = execute_google_request(
+            service.events().insert(calendarId=calendar_id, body=body),
+            operation="calendar event insert",
         )
     return {"action": "created", "event": result}
 
@@ -332,7 +336,10 @@ def _list_events_sync(
     if time_max_iso is not None:
         params["timeMax"] = time_max_iso
 
-    response = service.events().list(**params).execute()
+    response = execute_google_request(
+        service.events().list(**params),
+        operation="calendar events list",
+    )
     return response.get("items", [])
 
 
